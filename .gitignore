@@ -1,0 +1,18 @@
+# Secrets — copy config.example.yaml to config.yaml and fill in credentials
+config.yaml
+
+# Python
+.venv/
+__pycache__/
+.pytest_cache/
+
+# Runtime
+logs/
+
+# macOS
+.DS_Store
+
+# Firmware backups / build artifacts
+hardware/src/backup/
+hardware/.pio/
+hardware/.vscode/

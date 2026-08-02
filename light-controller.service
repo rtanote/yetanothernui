@@ -1,0 +1,15 @@
+[Unit]
+Description=Light auto-control BLE hub
+After=bluetooth.target network-online.target
+Wants=bluetooth.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/light-controller
+ExecStart=/home/pi/.local/bin/uv run python -m light_controller /home/pi/light-controller/config.yaml
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,27 @@
+ble:
+  device_name: "XIAO-Lux"
+  reconnect_interval: 5
+
+judge:
+  # Calibrated 2026-08-02 (curtains closed): light ON ~122-143, OFF = 0
+  lux_threshold: 60
+  start_time: "23:00"
+  end_time: "06:00"
+  force_off_time: "03:00"   # Rule 1: hard cutoff
+  reading_timeout: 3600     # Rule 2: seconds from light-ON to turn-off
+  off_debounce: 60          # seconds below threshold to count as OFF
+
+notification:
+  # Either set channel_access_token, OR set channel_id + channel_secret
+  # (a stateless token is then auto-issued per notification)
+  channel_access_token: ""
+  channel_id: "YOUR_CHANNEL_ID_HERE"
+  channel_secret: "YOUR_CHANNEL_SECRET_HERE"
+  user_id: "YOUR_USER_ID_HERE"
+  cooldown: 600
+
+logging:
+  level: "INFO"
+  file: "./logs/app.log"  # dev (macOS); use /var/log/light-controller/app.log in production
+  max_bytes: 10485760
+  backup_count: 5
