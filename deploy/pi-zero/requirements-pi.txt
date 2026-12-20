@@ -1,0 +1,14 @@
+# Pinned runtime deps for Raspberry Pi (Linux/BlueZ), exported from uv.lock.
+# Pi Zero W is ARMv6: uv/managed Python are not used there; install with pip into a venv.
+# Regenerate on Mac after `uv lock`:
+#   uv export --no-dev --no-hashes --no-emit-project --format requirements-txt \
+#     | grep -vE "sys_platform == '(darwin|win32)'" > deploy/pi-zero/requirements-pi.txt
+bleak==3.0.2
+certifi==2026.7.22
+charset-normalizer==3.4.9
+dbus-fast==5.0.22
+idna==3.18
+pyyaml==6.0.3
+requests==2.34.2
+typing-extensions==4.16.0 ; python_full_version < '3.12'
+urllib3==2.7.0

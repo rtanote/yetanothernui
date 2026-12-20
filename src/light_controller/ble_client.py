@@ -5,6 +5,7 @@ import logging
 from typing import Callable, Optional
 
 from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakBluetoothNotAvailableError, BleakError
 
 from .config import BleConfig
 
@@ -14,6 +15,16 @@ logger = logging.getLogger(__name__)
 UART_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 UART_RX_CHAR_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"  # central writes commands here
 UART_TX_CHAR_UUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"  # peripheral notifies data here
+
+# Consecutive scan errors (other than "adapter powered off") before giving up.
+# A BlueZ discovery left running by this process makes every later
+# StartDiscovery fail with org.bluez.Error.InProgress; only a fresh process
+# (systemd Restart=always) clears it.
+MAX_SCAN_FAILURES = 8
+
+
+class ScanStuckError(RuntimeError):
+    """BLE scanning keeps failing; the process should exit and be restarted."""
 
 
 class BLEClient:
@@ -39,6 +50,8 @@ class BLEClient:
         self.client: Optional[BleakClient] = None
         self._rx_buffer = ""
         self._disconnected = asyncio.Event()
+        self._adapter_unavailable = False
+        self._scan_failures = 0
 
     @property
     def is_connected(self) -> bool:
@@ -49,7 +62,8 @@ class BLEClient:
         logger.info("Scanning for BLE device '%s'...", name)
         device = await self._find_device(name)
         if device is None:
-            logger.warning("Device '%s' not found", name)
+            if not self._adapter_unavailable:
+                logger.warning("Device '%s' not found", name)
             return False
 
         self._disconnected.clear()
@@ -69,7 +83,33 @@ class BLEClient:
         # The firmware's advertising packet is full (flags + tx power + 128-bit
         # NUS UUID), so the name gets truncated (e.g., "XIAO-Lux" -> "XIAO-").
         # Match on NUS service UUID + name prefix instead of exact name.
-        found = await BleakScanner.discover(timeout=10.0, return_adv=True)
+        try:
+            found = await BleakScanner.discover(timeout=10.0, return_adv=True)
+        except BleakBluetoothNotAvailableError as e:
+            # Adapter powered off / rfkill-blocked: keep running and retry.
+            # Log loudly once, then quietly until the adapter comes back.
+            if not self._adapter_unavailable:
+                logger.warning("Bluetooth adapter unavailable, will keep retrying: %s", e)
+                self._adapter_unavailable = True
+            else:
+                logger.debug("Bluetooth adapter still unavailable: %s", e)
+            return None
+        except BleakError as e:
+            # e.g. org.bluez.Error.InProgress: a discovery is stuck. Retry a few
+            # times, then exit so systemd restarts us with a clean BlueZ session.
+            self._scan_failures += 1
+            logger.warning(
+                "BLE scan failed (%d/%d): %s", self._scan_failures, MAX_SCAN_FAILURES, e
+            )
+            if self._scan_failures >= MAX_SCAN_FAILURES:
+                raise ScanStuckError(
+                    f"BLE scan failed {self._scan_failures} times in a row: {e}"
+                ) from e
+            return None
+        self._scan_failures = 0
+        if self._adapter_unavailable:
+            logger.info("Bluetooth adapter is available again")
+            self._adapter_unavailable = False
         for device, adv in found.values():
             if UART_SERVICE_UUID.lower() not in (u.lower() for u in adv.service_uuids):
                 continue

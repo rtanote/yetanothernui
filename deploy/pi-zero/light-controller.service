@@ -1,0 +1,21 @@
+[Unit]
+Description=Yet Another NUI - light auto-off BLE hub
+After=bluetooth.target network-online.target
+Wants=bluetooth.target network-online.target
+
+[Service]
+Type=simple
+User=pi
+SupplementaryGroups=bluetooth
+WorkingDirectory=/home/pi/dev/yetanothernui
+ExecStart=/home/pi/dev/yetanothernui/venv/bin/python -m light_controller /home/pi/dev/yetanothernui/config.yaml
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+Environment="PYTHONUNBUFFERED=1"
+# Keep the BLE hub responsive next to whats-spinning on the single-core Pi Zero W
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

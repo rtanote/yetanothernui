@@ -6,7 +6,7 @@ import signal
 import sys
 from datetime import datetime
 
-from .ble_client import BLEClient
+from .ble_client import BLEClient, ScanStuckError
 from .config import Config, load_config
 from .judge import JudgeEngine, JudgeResult
 from .logging_setup import setup_logging
@@ -121,7 +121,12 @@ async def main() -> None:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, app.stop)
 
-    await app.run()
+    try:
+        await app.run()
+    except ScanStuckError as e:
+        logger.error("%s; exiting so systemd restarts the hub", e)
+        await app.ble.disconnect()
+        sys.exit(1)
 
 
 if __name__ == "__main__":
