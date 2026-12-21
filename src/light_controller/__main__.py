@@ -99,17 +99,23 @@ class App:
         """
         while self.running:
             now = datetime.now()
-            await asyncio.to_thread(
-                self.hub.record,
-                "heartbeat",
-                now,
-                ble_connected=self.ble.is_connected,
-                lux=self.last_lux,
-                lux_threshold=self.config.judge.lux_threshold,
-                in_judge_period=self.judge.is_in_judge_period(now),
-                judge_state=self.judge.state_name(now),
-                timer_remaining_s=self.judge.timer_remaining_s(now),
-            )
+            try:
+                await asyncio.to_thread(
+                    self.hub.record,
+                    "heartbeat",
+                    now,
+                    ble_connected=self.ble.is_connected,
+                    lux=self.last_lux,
+                    lux_threshold=self.config.judge.lux_threshold,
+                    in_judge_period=self.judge.is_in_judge_period(now),
+                    judge_state=self.judge.state_name(now),
+                    timer_remaining_s=self.judge.timer_remaining_s(now),
+                )
+            except Exception:
+                # Nothing is awaiting this task, so an exception getting out of
+                # here would stop the heartbeats for good, without a word in
+                # the log. Keep the loop, say what happened.
+                logger.exception("Heartbeat record failed; carrying on")
             await asyncio.sleep(self.config.hub.heartbeat_interval)
 
     async def record_light_state(self, now: datetime, lux: int) -> None:

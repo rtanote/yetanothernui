@@ -26,6 +26,7 @@ import json
 import logging
 import sqlite3
 import subprocess
+import threading
 import time as _time
 import uuid
 from datetime import datetime
@@ -51,9 +52,12 @@ _ENVELOPE_BYTES = 13
 # Compact, so that what is measured is what is sent.
 _SEPARATORS = (",", ":")
 
-# How long a timedatectl answer is reused. Heartbeats are 5 min apart, but
+# How long an answer about the clock is reused. Heartbeats are 5 min apart, but
 # turn_off and error records ask too, and those can arrive in bursts.
 _NTP_CACHE_SECONDS = 30
+
+# systemd-timesyncd keeps "synchronized" in here while the clock has been set.
+_TIMESYNC_DIR = Path("/run/systemd/timesync")
 
 # How long to stop trying after a send fails. Without this, every record waits
 # out a connection timeout while the hub is down -- including the one written
@@ -82,7 +86,15 @@ class Outbox:
         self.path = Path(path)
         if str(self.path.parent) not in ("", "."):
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, isolation_level=None)
+        # Records are written from asyncio.to_thread, so they arrive on worker
+        # threads -- not the one that opened this. Without check_same_thread
+        # the very first record raises, and because the heartbeat task is never
+        # awaited the exception is swallowed and the heartbeats simply stop.
+        # The lock is then on us: the workers are not the same thread either.
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(
+            self.path, isolation_level=None, check_same_thread=False
+        )
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute(
             "CREATE TABLE IF NOT EXISTS pending ("
@@ -93,13 +105,15 @@ class Outbox:
         )
 
     def add(self, event: dict[str, Any]) -> None:
-        self._db.execute(
-            "INSERT OR IGNORE INTO pending (id, queued_at, payload) VALUES (?, ?, ?)",
-            (event["id"], now_iso(), dump_event(event)),
-        )
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO pending (id, queued_at, payload) VALUES (?, ?, ?)",
+                (event["id"], now_iso(), dump_event(event)),
+            )
 
     def count(self) -> int:
-        return int(self._db.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
+        with self._lock:
+            return int(self._db.execute("SELECT COUNT(*) FROM pending").fetchone()[0])
 
     def take(self, max_bytes: int) -> list[tuple[str, str, int]]:
         """Oldest-first run of records whose batch body fits in max_bytes.
@@ -108,9 +122,10 @@ class Outbox:
         size does not fit is the signal for the caller to drop it -- otherwise it
         would block everything queued behind it forever.
         """
-        rows = self._db.execute(
-            "SELECT id, payload FROM pending ORDER BY rowid LIMIT 5000"
-        ).fetchall()
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT id, payload FROM pending ORDER BY rowid LIMIT 5000"
+            ).fetchall()
         batch: list[tuple[str, str, int]] = []
         total = _ENVELOPE_BYTES
         for row_id, payload in rows:
@@ -128,10 +143,12 @@ class Outbox:
         rows = [(i,) for i in ids]
         if not rows:
             return
-        self._db.executemany("DELETE FROM pending WHERE id = ?", rows)
+        with self._lock:
+            self._db.executemany("DELETE FROM pending WHERE id = ?", rows)
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._db.close()
 
 
 class HubClient:
@@ -144,12 +161,26 @@ class HubClient:
         retry_backoff: float = _RETRY_BACKOFF_SECONDS,
     ):
         self.config = config
-        self.outbox = outbox or Outbox(config.outbox)
         self.retry_backoff = retry_backoff
         self._retry_after = 0.0
         self._ntp_cache: Optional[tuple[float, bool]] = None
         self._warned_no_timedatectl = False
         self._warned_unauthorized = False
+
+        # Nothing here may stop the light from being turned off. Keeping the
+        # record is the secondary job: if the outbox cannot even be opened (the
+        # usual cause being an outbox path under /var/lib without the service
+        # unit that creates it), say so and carry on without recording.
+        self.outbox: Optional[Outbox] = outbox
+        if self.outbox is None and config.enabled:
+            try:
+                self.outbox = Outbox(config.outbox)
+            except Exception:
+                logger.exception(
+                    "Cannot open the outbox at %s; records will not be kept. "
+                    "The light still gets turned off.",
+                    config.outbox,
+                )
 
     # --- clock -----------------------------------------------------------
 
@@ -164,57 +195,91 @@ class HubClient:
         mono = _time.monotonic() if monotonic is None else monotonic
         if self._ntp_cache is not None and mono - self._ntp_cache[0] < _NTP_CACHE_SECONDS:
             return self._ntp_cache[1]
+        synced = self._read_ntp_synced()
+        self._ntp_cache = (mono, synced)
+        return synced
 
-        synced = True
+    def _read_ntp_synced(self) -> bool:
+        # systemd-timesyncd keeps this file present exactly while the clock has
+        # been set, so reading it costs nothing. Asking timedatectl instead
+        # forks a process and goes over D-Bus, which on the Pi Zero W (one
+        # ARMv6 core, shared with whats-spinning) outran the timeout -- and a
+        # timeout used to be reported as "the clock is fine", which is the one
+        # answer that must never be guessed.
+        if _TIMESYNC_DIR.is_dir():
+            return (_TIMESYNC_DIR / "synchronized").exists()
+
         try:
             out = subprocess.run(
                 ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=15,
             )
-            synced = out.stdout.strip() == "yes"
+            return out.stdout.strip() == "yes"
+        except subprocess.TimeoutExpired:
+            # Say nothing new rather than claim the clock is fine.
+            last = self._ntp_cache[1] if self._ntp_cache is not None else True
+            logger.warning("timedatectl timed out; reusing ntp_synced=%s", last)
+            return last
         except (OSError, subprocess.SubprocessError):
-            # Not systemd (a Mac during development). Assume the clock is fine,
-            # but say so once -- on the Pi this would be the interesting case.
+            # Not systemd at all (a Mac during development).
             if not self._warned_no_timedatectl:
                 logger.warning("timedatectl unavailable; reporting ntp_synced=true")
                 self._warned_no_timedatectl = True
-        self._ntp_cache = (mono, synced)
-        return synced
+            return True
 
     # --- recording ---------------------------------------------------------
 
     def record(
         self, type_: str, now: Optional[datetime] = None, **fields: Any
     ) -> Optional[str]:
-        """Queue one record and try to ship what is queued. Returns its id."""
-        if not self.config.enabled:
+        """Queue one record and try to ship what is queued. Returns its id.
+
+        Never raises: a record that cannot be kept is worth a log line, not a
+        turn-off that does not happen.
+        """
+        if not self.config.enabled or self.outbox is None:
             return None
-        event: dict[str, Any] = {
-            "id": str(uuid.uuid4()),
-            "type": type_,
-            "ts": now_iso(now),
-        }
-        event.update(fields)
-        # The hub takes ntp_synced on any record and prefers it over the last
-        # heartbeat, which is what gets records right in the minutes after a
-        # boot, before the first heartbeat has gone out.
-        event.setdefault("ntp_synced", self.ntp_synced())
-        if type_ == "heartbeat":
-            event.setdefault("app_version", APP_VERSION)
-        self.outbox.add(event)
+        try:
+            event: dict[str, Any] = {
+                "id": str(uuid.uuid4()),
+                "type": type_,
+                "ts": now_iso(now),
+            }
+            event.update(fields)
+            # The hub takes ntp_synced on any record and prefers it over the
+            # last heartbeat, which is what gets records right in the minutes
+            # after a boot, before the first heartbeat has gone out.
+            event.setdefault("ntp_synced", self.ntp_synced())
+            if type_ == "heartbeat":
+                event.setdefault("app_version", APP_VERSION)
+            self.outbox.add(event)
+        except Exception:
+            logger.exception("Could not queue a %s record", type_)
+            return None
         self.flush()
         return event["id"]
 
     # --- shipping ----------------------------------------------------------
 
     def flush(self) -> bool:
-        """Send queued records oldest first. True if the outbox is now empty."""
-        if not self.config.enabled:
+        """Send queued records oldest first. True if the outbox is now empty.
+
+        Never raises, for the same reason record() does not.
+        """
+        if not self.config.enabled or self.outbox is None:
             return True
         if _time.monotonic() < self._retry_after:
             return False
+        try:
+            return self._flush()
+        except Exception:
+            logger.exception("Could not ship records to the hub")
+            self._hold_off()
+            return False
+
+    def _flush(self) -> bool:
         while True:
             batch = self.outbox.take(self.config.max_batch_bytes)
             if not batch:
@@ -300,7 +365,8 @@ class HubClient:
         self._retry_after = _time.monotonic() + self.retry_backoff
 
     def close(self) -> None:
-        self.outbox.close()
+        if self.outbox is not None:
+            self.outbox.close()
 
 
 def _type_of(payload: str) -> str:
