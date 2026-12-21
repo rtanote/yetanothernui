@@ -20,6 +20,27 @@ notification:
   user_id: "YOUR_USER_ID_HERE"
   cooldown: 600
 
+hub:
+  # nui-hub (https://github.com/rtanote/nui-hub): where records are kept so
+  # Muse and Claude can be asked "what time did the light go off last night?".
+  # LINE notifications are unaffected -- they stay the immediate telling, this
+  # is the record.
+  #
+  # url is the base the hub is published under, WITHOUT /ingest; the client
+  # appends it. ingest_token is the write-only token (the read-only one cannot
+  # write, and vice versa). Both are secrets: this file is gitignored, and the
+  # hub never logs them. With either empty, shipping stays off.
+  enabled: false
+  url: "https://YOUR_HUB_HOST/YOUR_SECRET_PATH_HERE"
+  ingest_token: "YOUR_INGEST_TOKEN_HERE"
+  heartbeat_interval: 300   # seconds; the hub calls the device stale after 15 min
+  # Records wait here while the hub cannot be reached, and go out oldest-first
+  # when it can. On the Pi use /var/lib/light-controller/outbox.sqlite (the
+  # service unit creates that directory).
+  outbox: "./outbox.sqlite"
+  max_batch_bytes: 262144   # 256 KiB -- the hub answers 413 above this
+  timeout: 10
+
 logging:
   level: "INFO"
   file: "./logs/app.log"  # dev (macOS); use /var/log/light-controller/app.log in production

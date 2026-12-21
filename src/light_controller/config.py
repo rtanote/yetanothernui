@@ -41,6 +41,23 @@ class NotificationConfig:
 
 
 @dataclass
+class HubConfig:
+    """Where records are shipped (nui-hub). Off until a url and token are set.
+
+    max_batch_bytes mirrors the limit the hub enforces (256 KiB); it is a
+    config value only so the two can be changed together.
+    """
+
+    enabled: bool = False
+    url: str = ""
+    ingest_token: str = ""
+    heartbeat_interval: int = 300
+    outbox: str = "./outbox.sqlite"
+    max_batch_bytes: int = 262144
+    timeout: int = 10
+
+
+@dataclass
 class LoggingConfig:
     level: str = "INFO"
     file: str = "./logs/app.log"
@@ -53,6 +70,7 @@ class Config:
     ble: BleConfig = field(default_factory=BleConfig)
     judge: JudgeConfig = field(default_factory=JudgeConfig)
     notification: NotificationConfig = field(default_factory=NotificationConfig)
+    hub: HubConfig = field(default_factory=HubConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
 
 
@@ -99,6 +117,26 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     config.notification.cooldown = int(
         notification.get("cooldown", config.notification.cooldown)
     )
+
+    hub = data.get("hub", {})
+    config.hub.url = hub.get("url", config.hub.url)
+    config.hub.ingest_token = hub.get("ingest_token", config.hub.ingest_token)
+    config.hub.heartbeat_interval = int(
+        hub.get("heartbeat_interval", config.hub.heartbeat_interval)
+    )
+    config.hub.outbox = hub.get("outbox", config.hub.outbox)
+    config.hub.max_batch_bytes = int(
+        hub.get("max_batch_bytes", config.hub.max_batch_bytes)
+    )
+    config.hub.timeout = int(hub.get("timeout", config.hub.timeout))
+    # Shipping stays off unless it is asked for AND there is somewhere to ship
+    # to: a half-filled hub section must not make every record pile up in the
+    # outbox, or get posted at nothing.
+    config.hub.enabled = bool(hub.get("enabled", config.hub.enabled)) and bool(
+        config.hub.url and config.hub.ingest_token
+    )
+    if hub.get("enabled") and not config.hub.enabled:
+        logger.warning("hub.enabled is set but hub.url or hub.ingest_token is empty")
 
     log = data.get("logging", {})
     config.logging.level = log.get("level", config.logging.level)

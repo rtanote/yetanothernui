@@ -8,6 +8,7 @@ __pycache__/
 
 # Runtime
 logs/
+outbox.sqlite*
 
 # macOS
 .DS_Store

@@ -51,8 +51,55 @@ Edit `config.yaml`. Key parameters:
 | `judge.off_debounce` | 60 | Seconds below threshold to count as OFF |
 | `notification.channel_access_token` | — | LINE Messaging API token |
 | `notification.user_id` | — | Push message destination |
+| `hub.enabled` | false | Ship records to nui-hub (needs url + ingest_token) |
+| `hub.url` | — | Hub base URL, without `/ingest` |
+| `hub.ingest_token` | — | Write-only token (it cannot read; the read one cannot write) |
+| `hub.outbox` | ./outbox.sqlite | Where records wait while the hub is unreachable |
 
 Keep `config.yaml` permission at 600 (contains the LINE token).
+
+## Recording to nui-hub
+
+LINE tells you the moment the light goes off. [nui-hub](https://github.com/rtanote/nui-hub)
+keeps the record, so Muse (or Claude) can be asked "what time did the light go off
+last night?", "how often did it switch off by itself this fortnight?" and "is the
+device alive?" over MCP. The hub is read-only to them; the Pi is the only writer.
+
+Set `hub.url` to the base the hub is published under (no `/ingest` -- the client
+appends it) and `hub.ingest_token` to the write-only token, then `hub.enabled: true`.
+With either value missing, shipping stays off and nothing is queued.
+
+What gets sent:
+
+| Record | When |
+| --- | --- |
+| `heartbeat` | Every `hub.heartbeat_interval` seconds (default 300), starting at launch |
+| `light_state` | On the judge settling on on/off inside the judgment period, after the off-debounce |
+| `turn_off` | Once per attempt, with `verified` and `attempts`, whether it worked or not |
+| `error` | A wedged BLE scan, a failed send, a turn-off never confirmed |
+
+Three things to leave alone when changing this:
+
+- **Each record gets an id here and keeps it across resends.** The hub drops a
+  second record with the same id, which is what makes resending a whole batch
+  safe rather than a way to double-count a night.
+- **Records go out oldest first.** The hub decides "the clock was not set when
+  this happened" from the order it *received* things, so a newest-first flush
+  would mark the wrong records.
+- **`turn_off.rule` is `force_off` or `reading_timer`.** Not `reading_timeout`,
+  which is what `JudgeResult` calls it; the hub answers 400 to anything else.
+  `HUB_RULES` in `__main__.py` is the translation.
+
+While the hub cannot be reached, records wait in `hub.outbox` (SQLite) and go out
+together later, in batches of at most `hub.max_batch_bytes` (256 KiB, which is
+also the hub limit). A send that fails stops further attempts for a minute --
+without that, every record would wait out a connection timeout of its own,
+including the one written just before the LINE notification.
+
+The Pi has no RTC and gets its time from NTP, so every record carries
+`ntp_synced` (from `timedatectl`). The hub marks records taken while it was
+false, rather than quietly storing a wrong time -- which matters here, because
+the whole point of the record is *what time* the light went off.
 
 ## LINE Messaging API Setup
 

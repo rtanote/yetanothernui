@@ -46,6 +46,33 @@ class JudgeEngine:
     def _in_force_off_window(self, now: datetime) -> bool:
         return _in_window(now.time(), self.config.force_off_time, self.config.end_time)
 
+    def state_name(self, now: datetime) -> str:
+        """One word for what the engine is doing, for a heartbeat record.
+
+        The hub stores this as an opaque string and hands it back unread, so
+        these names are only for a person (or Muse) reading the records.
+        """
+        if not self.is_in_judge_period(now):
+            return "idle"
+        if not self.light_is_on:
+            return "dark"
+        # Checked before the reading timer because Rule 1 wins in update(): with
+        # the light on inside the cutoff window, the next sample turns it off.
+        if not self.force_off_fired and self._in_force_off_window(now):
+            return "waiting_force_off"
+        if self.reading_timer_start is not None:
+            return "reading_timer"
+        return "lit"
+
+    def timer_remaining_s(self, now: datetime) -> Optional[int]:
+        """Seconds left on the reading timer, or None when none is running."""
+        if self.reading_timer_start is None:
+            return None
+        remaining = timedelta(seconds=self.config.reading_timeout) - (
+            now - self.reading_timer_start
+        )
+        return max(0, int(remaining.total_seconds()))
+
     def update(self, lux: int, now: datetime) -> JudgeResult:
         in_period = self.is_in_judge_period(now)
 

@@ -5,9 +5,11 @@ import logging
 import signal
 import sys
 from datetime import datetime
+from typing import Optional
 
 from .ble_client import BLEClient, ScanStuckError
 from .config import Config, load_config
+from .hub_client import HubClient
 from .judge import JudgeEngine, JudgeResult
 from .logging_setup import setup_logging
 from .notifier import LineNotifier
@@ -22,15 +24,25 @@ RULE_LABELS = {
     JudgeResult.READING_TIMEOUT: "1-hour reading timer",
 }
 
+# The hub names the second rule "reading_timer", not "reading_timeout", and
+# rejects anything else with a 400. Keep this mapping, do not pass .value.
+HUB_RULES = {
+    JudgeResult.FORCE_OFF: "force_off",
+    JudgeResult.READING_TIMEOUT: "reading_timer",
+}
+
 
 class App:
     def __init__(self, config: Config):
         self.config = config
         self.judge = JudgeEngine(config.judge)
         self.notifier = LineNotifier(config.notification)
+        self.hub = HubClient(config.hub)
         self.lux_queue: asyncio.Queue[int] = asyncio.Queue()
         self.ble = BLEClient(config.ble, on_lux=self.lux_queue.put_nowait)
         self.running = True
+        self.last_lux: Optional[int] = None
+        self._last_light_on: Optional[bool] = None
 
     async def run(self) -> None:
         logger.info(
@@ -43,33 +55,88 @@ class App:
             self.config.judge.reading_timeout,
             self.config.judge.off_debounce,
         )
+        heartbeat = asyncio.create_task(self.heartbeat_loop())
         loop = asyncio.get_running_loop()
         last_data = loop.time()
-        while self.running:
-            if not self.ble.is_connected:
-                if not await self.ble.scan_and_connect():
-                    await asyncio.sleep(self.config.ble.reconnect_interval)
+        try:
+            while self.running:
+                if not self.ble.is_connected:
+                    if not await self.ble.scan_and_connect():
+                        await asyncio.sleep(self.config.ble.reconnect_interval)
+                        continue
+                    last_data = loop.time()
+
+                try:
+                    lux = await asyncio.wait_for(self.lux_queue.get(), timeout=10)
+                    last_data = loop.time()
+                except asyncio.TimeoutError:
+                    # Firmware sends lux every ~1s; a silent "connected" link is dead
+                    # (CoreBluetooth does not always fire the disconnect callback)
+                    if loop.time() - last_data > 30:
+                        logger.warning("No data for 30s despite connection, reconnecting")
+                        await self.ble.disconnect()
                     continue
-                last_data = loop.time()
 
-            try:
-                lux = await asyncio.wait_for(self.lux_queue.get(), timeout=10)
-                last_data = loop.time()
-            except asyncio.TimeoutError:
-                # Firmware sends lux every ~1s; a silent "connected" link is dead
-                # (CoreBluetooth does not always fire the disconnect callback)
-                if loop.time() - last_data > 30:
-                    logger.warning("No data for 30s despite connection, reconnecting")
-                    await self.ble.disconnect()
-                continue
-
-            logger.debug("lux=%d", lux)
-            result = self.judge.update(lux, datetime.now())
-            if result is not JudgeResult.NONE:
-                await self.handle_turn_off(result, lux)
+                logger.debug("lux=%d", lux)
+                self.last_lux = lux
+                now = datetime.now()
+                result = self.judge.update(lux, now)
+                await self.record_light_state(now, lux)
+                if result is not JudgeResult.NONE:
+                    await self.handle_turn_off(result, lux)
+        finally:
+            heartbeat.cancel()
 
         await self.ble.disconnect()
         logger.info("Stopped")
+
+    async def heartbeat_loop(self) -> None:
+        """A record every hub.heartbeat_interval seconds, starting now.
+
+        The hub calls the device stale when these stop arriving, so the first
+        one goes out before the first sleep: after a restart that is what says
+        the hub is being talked to again.
+        """
+        while self.running:
+            now = datetime.now()
+            await asyncio.to_thread(
+                self.hub.record,
+                "heartbeat",
+                now,
+                ble_connected=self.ble.is_connected,
+                lux=self.last_lux,
+                lux_threshold=self.config.judge.lux_threshold,
+                in_judge_period=self.judge.is_in_judge_period(now),
+                judge_state=self.judge.state_name(now),
+                timer_remaining_s=self.judge.timer_remaining_s(now),
+            )
+            await asyncio.sleep(self.config.hub.heartbeat_interval)
+
+    async def record_light_state(self, now: datetime, lux: int) -> None:
+        """Record on/off once the judge has settled on it, inside the period.
+
+        The judge only tracks the light during the judgment period, and only
+        after the off-debounce, which is exactly what the hub wants to store.
+        The state the period *starts* in is deliberately not recorded as a
+        transition -- the heartbeats carry lux every few minutes, so "was it on
+        at 23:00" is already answerable, while a light_state "on" at 23:00 would
+        read as someone having switched it on then.
+        """
+        if not self.judge.is_in_judge_period(now):
+            self._last_light_on = None
+            return
+        is_on = self.judge.light_is_on
+        if self._last_light_on is None or is_on == self._last_light_on:
+            self._last_light_on = is_on
+            return
+        self._last_light_on = is_on
+        await asyncio.to_thread(
+            self.hub.record,
+            "light_state",
+            now,
+            state="on" if is_on else "off",
+            lux=lux,
+        )
 
     async def handle_turn_off(self, result: JudgeResult, lux_at_detection: int) -> None:
         rule = RULE_LABELS[result]
@@ -78,8 +145,28 @@ class App:
         for attempt in range(1, TURN_OFF_RETRIES + 1):
             if not await self.ble.send_command("off"):
                 logger.warning("Turn-off attempt %d: send failed", attempt)
+                await asyncio.to_thread(
+                    self.hub.record,
+                    "error",
+                    None,
+                    kind="turn_off_send_failed",
+                    message="BLE send failed on attempt %d (%s)" % (attempt, rule),
+                )
                 continue
-            if await self.verify_light_off():
+            verified, lux_after = await self.verify_light_off()
+            # One record per attempt, so a night where the first try failed can
+            # be told from one that worked immediately.
+            await asyncio.to_thread(
+                self.hub.record,
+                "turn_off",
+                None,
+                rule=HUB_RULES[result],
+                lux_at_detection=lux_at_detection,
+                lux_after=lux_after,
+                verified=verified,
+                attempts=attempt,
+            )
+            if verified:
                 now = datetime.now()
                 message = (
                     f"おやすみなさい 💤 電気を消しました。\n"
@@ -90,10 +177,21 @@ class App:
             logger.warning("Turn-off attempt %d: illuminance did not decrease", attempt)
 
         logger.error("Turn-off failed after %d attempts", TURN_OFF_RETRIES)
+        await asyncio.to_thread(
+            self.hub.record,
+            "error",
+            None,
+            kind="turn_off_unverified",
+            message="Turn-off (%s) not confirmed after %d attempts"
+            % (rule, TURN_OFF_RETRIES),
+        )
 
-    async def verify_light_off(self) -> bool:
+    async def verify_light_off(self) -> tuple[bool, Optional[int]]:
+        """Wait for the illuminance to drop. Also reports the last lux seen,
+        which is what the hub stores as lux_after."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + VERIFY_TIMEOUT
+        last_lux: Optional[int] = None
         while loop.time() < deadline:
             try:
                 lux = await asyncio.wait_for(
@@ -101,10 +199,12 @@ class App:
                 )
             except asyncio.TimeoutError:
                 break
+            last_lux = lux
+            self.last_lux = lux
             if lux <= self.config.judge.lux_threshold:
                 logger.info("Turn-off verified (lux=%d)", lux)
-                return True
-        return False
+                return True, lux
+        return False, last_lux
 
     def stop(self) -> None:
         logger.info("Shutdown requested")
@@ -125,8 +225,13 @@ async def main() -> None:
         await app.run()
     except ScanStuckError as e:
         logger.error("%s; exiting so systemd restarts the hub", e)
+        # Sent before exiting, so the gap in the heartbeats has a reason next to
+        # it. Blocking here is fine: the process is on its way out.
+        app.hub.record("error", kind="ble_scan_stuck", message=str(e))
         await app.ble.disconnect()
         sys.exit(1)
+    finally:
+        app.hub.close()
 
 
 if __name__ == "__main__":

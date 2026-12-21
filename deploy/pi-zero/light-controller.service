@@ -7,6 +7,8 @@ Wants=bluetooth.target network-online.target
 Type=simple
 User=pi
 SupplementaryGroups=bluetooth
+# Creates /var/lib/light-controller, where the nui-hub outbox lives
+StateDirectory=light-controller
 WorkingDirectory=/home/pi/dev/yetanothernui
 ExecStart=/home/pi/dev/yetanothernui/venv/bin/python -m light_controller /home/pi/dev/yetanothernui/config.yaml
 Restart=always
