@@ -101,6 +101,39 @@ The Pi has no RTC and gets its time from NTP, so every record carries
 false, rather than quietly storing a wrong time -- which matters here, because
 the whole point of the record is *what time* the light went off.
 
+
+### Turning the light off on request
+
+The hub can also be asked -- by Muse, through its MCP `turn_off` tool -- to have
+the light switched off. **The Pi never opens a port for this.** It asks the hub
+every `hub.command_poll_interval` seconds (default 60) whether anyone has asked
+for anything, carries it out, and reports back the same way it reports a rule
+firing. Nothing reaches in from the internet.
+
+The hub hands a command over once and never again, so one that is fetched and
+then dropped is a light that never goes off. Three things guard against the
+failure that actually matters here -- the light going off at four in the morning
+because of a request made at eight the previous evening:
+
+- The hub does not hand over a command past its `expires_at` (five minutes by
+  default).
+- **This end checks `expires_at` too**, because a command can expire between
+  being fetched and being acted on. It only checks when the clock has been set:
+  with no RTC, judging an expiry against a 1970 clock would throw away every
+  command rather than the stale ones.
+- A commanded turn-off is reported with `rule: "command"` and the `command_id`,
+  so the hub counts it apart from the ones the rules fired, and can say which
+  request it was the result of.
+
+**No LINE message goes out for a commanded turn-off.** Whoever asked is being
+answered where they asked, and "おやすみなさい" is the wrong thing to say at two
+in the afternoon.
+
+When the hub has no command path at all -- which is its default, and what it
+does until someone gives it a command token -- it answers 404 here. That is
+logged once and then asked about every ten minutes, so switching the hub's
+command path on later needs nothing done to the Pi.
+
 ## LINE Messaging API Setup
 
 LINE Notify was discontinued (2025-03-31); this project uses the Messaging API.

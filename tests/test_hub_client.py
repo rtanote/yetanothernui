@@ -173,6 +173,59 @@ def test_a_record_too_big_for_one_batch_is_dropped(mock_post, tmp_path):
     assert mock_post.call_count == 0
 
 
+@patch("light_controller.hub_client.requests.get")
+def test_fetch_command_returns_what_the_hub_handed_over(mock_get, tmp_path):
+    mock_get.return_value = MagicMock(
+        status_code=200, json=lambda: {"command": {"id": "cmd-1", "action": "turn_off"}}
+    )
+    client = make_client(tmp_path)
+
+    got = client.fetch_command()
+
+    assert got == {"id": "cmd-1", "action": "turn_off"}
+    call = mock_get.call_args
+    assert call.args[0] == "https://example.test/secret-path/commands/next"
+    assert call.kwargs["headers"]["Authorization"] == "Bearer ingest-tok"
+
+
+@patch("light_controller.hub_client.requests.get")
+def test_fetch_command_with_nothing_to_do(mock_get, tmp_path):
+    mock_get.return_value = MagicMock(status_code=200, json=lambda: {"command": None})
+    assert make_client(tmp_path).fetch_command() is None
+
+
+@patch("light_controller.hub_client.requests.get")
+def test_a_hub_without_a_command_path_is_asked_rarely(mock_get, tmp_path):
+    """404 is the hub saying it has no command endpoint -- its default, and the
+    state it is in today. Asking every minute forever would be noise."""
+    mock_get.return_value = MagicMock(status_code=404, text="Not Found")
+    client = make_client(tmp_path)
+
+    assert client.fetch_command() is None
+    assert client.fetch_command() is None
+    assert mock_get.call_count == 1, "the second ask should have been held back"
+
+    # ... but it is asked again later, so turning the hub's command path on
+    # needs nothing done to the Pi
+    client._command_retry_after = 0.0
+    mock_get.return_value = MagicMock(
+        status_code=200, json=lambda: {"command": {"id": "cmd-2"}}
+    )
+    assert client.fetch_command() == {"id": "cmd-2"}
+
+
+@patch("light_controller.hub_client.requests.get")
+def test_an_unreachable_hub_yields_no_command(mock_get, tmp_path):
+    mock_get.side_effect = req.ConnectionError("no route")
+    assert make_client(tmp_path).fetch_command() is None
+
+
+@patch("light_controller.hub_client.requests.get")
+def test_a_disabled_hub_is_never_asked(mock_get, tmp_path):
+    assert make_client(tmp_path, enabled=False).fetch_command() is None
+    assert mock_get.call_count == 0
+
+
 def expire_clock_cache(client):
     """Age the cached answer without forgetting it, as 30 s would."""
     when, value = client._ntp_cache

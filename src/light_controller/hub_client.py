@@ -65,6 +65,13 @@ _TIMESYNC_DIR = Path("/run/systemd/timesync")
 # records are not lost meanwhile; they wait in the outbox.
 _RETRY_BACKOFF_SECONDS = 60.0
 
+# The hub answers 404 on the command endpoint while nobody has been given the
+# power to command (its NUI_COMMAND_TOKEN is unset), which is its default and
+# the state it is in today. Asking every minute forever would be noise, so back
+# right off -- but keep asking occasionally, so that turning the hub's command
+# path on needs nothing done to the Pi.
+_COMMANDS_ABSENT_BACKOFF_SECONDS = 600.0
+
 
 def now_iso(now: Optional[datetime] = None) -> str:
     """ISO 8601 with an offset. The hub rejects a timestamp without one."""
@@ -163,9 +170,11 @@ class HubClient:
         self.config = config
         self.retry_backoff = retry_backoff
         self._retry_after = 0.0
+        self._command_retry_after = 0.0
         self._ntp_cache: Optional[tuple[float, bool]] = None
         self._warned_no_timedatectl = False
         self._warned_unauthorized = False
+        self._warned_no_commands = False
 
         # Nothing here may stop the light from being turned off. Keeping the
         # record is the secondary job: if the outbox cannot even be opened (the
@@ -360,6 +369,61 @@ class HubClient:
         )
         self._hold_off()
         return False
+
+    # --- asking for something to do ------------------------------------------
+
+    def fetch_command(self) -> Optional[dict[str, Any]]:
+        """The one thing the hub has been asked to have us do, or None.
+
+        A command is handed over once and never again, so whatever comes back
+        here is ours to carry out -- or to drop on the floor, in which case
+        nobody turns the light off. Never raises.
+        """
+        if not self.config.enabled:
+            return None
+        if _time.monotonic() < self._command_retry_after:
+            return None
+        try:
+            response = requests.get(
+                self.config.url.rstrip("/") + "/commands/next",
+                headers={"Authorization": "Bearer " + self.config.ingest_token},
+                timeout=self.config.timeout,
+            )
+        except requests.RequestException as e:
+            logger.info("Could not ask the hub for a command (%s)", e)
+            self._command_retry_after = _time.monotonic() + self.retry_backoff
+            return None
+        except Exception:
+            logger.exception("Could not ask the hub for a command")
+            self._command_retry_after = _time.monotonic() + self.retry_backoff
+            return None
+
+        if response.status_code == 200:
+            self._warned_no_commands = False
+            try:
+                return response.json().get("command")
+            except ValueError:
+                logger.error("The hub answered the command endpoint with no JSON")
+                return None
+
+        if response.status_code == 404:
+            # Either the hub has no command path at all (its default), or the
+            # token is wrong. It does not say which, by design.
+            if not self._warned_no_commands:
+                logger.info(
+                    "The hub has no command endpoint (or will not take this token); "
+                    "asking again every %d min",
+                    int(_COMMANDS_ABSENT_BACKOFF_SECONDS // 60),
+                )
+                self._warned_no_commands = True
+            self._command_retry_after = (
+                _time.monotonic() + _COMMANDS_ABSENT_BACKOFF_SECONDS
+            )
+            return None
+
+        logger.warning("The hub answered %d when asked for a command", response.status_code)
+        self._command_retry_after = _time.monotonic() + self.retry_backoff
+        return None
 
     def _hold_off(self) -> None:
         self._retry_after = _time.monotonic() + self.retry_backoff

@@ -34,6 +34,7 @@ hub:
   url: "https://YOUR_HUB_HOST/YOUR_SECRET_PATH_HERE"
   ingest_token: "YOUR_INGEST_TOKEN_HERE"
   heartbeat_interval: 300   # seconds; the hub calls the device stale after 15 min
+  command_poll_interval: 60  # seconds between asking the hub for something to do
   # Records wait here while the hub cannot be reached, and go out oldest-first
   # when it can. On the Pi use /var/lib/light-controller/outbox.sqlite (the
   # service unit creates that directory).

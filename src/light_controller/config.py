@@ -52,6 +52,7 @@ class HubConfig:
     url: str = ""
     ingest_token: str = ""
     heartbeat_interval: int = 300
+    command_poll_interval: int = 60
     outbox: str = "./outbox.sqlite"
     max_batch_bytes: int = 262144
     timeout: int = 10
@@ -123,6 +124,9 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     config.hub.ingest_token = hub.get("ingest_token", config.hub.ingest_token)
     config.hub.heartbeat_interval = int(
         hub.get("heartbeat_interval", config.hub.heartbeat_interval)
+    )
+    config.hub.command_poll_interval = int(
+        hub.get("command_poll_interval", config.hub.command_poll_interval)
     )
     config.hub.outbox = hub.get("outbox", config.hub.outbox)
     config.hub.max_batch_bytes = int(

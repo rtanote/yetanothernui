@@ -56,6 +56,7 @@ class App:
             self.config.judge.off_debounce,
         )
         heartbeat = asyncio.create_task(self.heartbeat_loop())
+        commands = asyncio.create_task(self.command_loop())
         loop = asyncio.get_running_loop()
         last_data = loop.time()
         try:
@@ -86,6 +87,7 @@ class App:
                     await self.handle_turn_off(result, lux)
         finally:
             heartbeat.cancel()
+            commands.cancel()
 
         await self.ble.disconnect()
         logger.info("Stopped")
@@ -145,8 +147,25 @@ class App:
         )
 
     async def handle_turn_off(self, result: JudgeResult, lux_at_detection: int) -> None:
-        rule = RULE_LABELS[result]
+        await self.turn_off(
+            RULE_LABELS[result], HUB_RULES[result], lux_at_detection, notify=True
+        )
+
+    async def turn_off(
+        self,
+        rule: str,
+        hub_rule: str,
+        lux_at_detection: int,
+        *,
+        notify: bool,
+        command_id: Optional[str] = None,
+    ) -> bool:
+        """Send "off" until the illuminance says it worked. True if it did."""
         logger.info("Turn-off triggered by %s (lux=%d)", rule, lux_at_detection)
+        # Left out entirely when there is no command, rather than sent as null:
+        # the rules fire on their own, and a null would read as "asked for, by
+        # nobody".
+        of_command = {"command_id": command_id} if command_id else {}
 
         for attempt in range(1, TURN_OFF_RETRIES + 1):
             if not await self.ble.send_command("off"):
@@ -157,6 +176,7 @@ class App:
                     None,
                     kind="turn_off_send_failed",
                     message="BLE send failed on attempt %d (%s)" % (attempt, rule),
+                    **of_command,
                 )
                 continue
             verified, lux_after = await self.verify_light_off()
@@ -166,20 +186,22 @@ class App:
                 self.hub.record,
                 "turn_off",
                 None,
-                rule=HUB_RULES[result],
+                rule=hub_rule,
                 lux_at_detection=lux_at_detection,
                 lux_after=lux_after,
                 verified=verified,
                 attempts=attempt,
+                **of_command,
             )
             if verified:
-                now = datetime.now()
-                message = (
-                    f"おやすみなさい 💤 電気を消しました。\n"
-                    f"時刻: {now:%H:%M} / ルール: {rule} / 照度: {lux_at_detection}"
-                )
-                await asyncio.to_thread(self.notifier.notify, message, now)
-                return
+                if notify:
+                    now = datetime.now()
+                    message = (
+                        f"おやすみなさい 💤 電気を消しました。\n"
+                        f"時刻: {now:%H:%M} / ルール: {rule} / 照度: {lux_at_detection}"
+                    )
+                    await asyncio.to_thread(self.notifier.notify, message, now)
+                return True
             logger.warning("Turn-off attempt %d: illuminance did not decrease", attempt)
 
         logger.error("Turn-off failed after %d attempts", TURN_OFF_RETRIES)
@@ -190,7 +212,83 @@ class App:
             kind="turn_off_unverified",
             message="Turn-off (%s) not confirmed after %d attempts"
             % (rule, TURN_OFF_RETRIES),
+            **of_command,
         )
+        return False
+
+    async def command_loop(self) -> None:
+        """Ask the hub whether anyone has asked for the light to go off.
+
+        The Pi pulls; the hub never reaches in. That is what keeps this device
+        off the internet -- see the hub's SPEC.
+        """
+        while self.running:
+            await asyncio.sleep(self.config.hub.command_poll_interval)
+            try:
+                command = await asyncio.to_thread(self.hub.fetch_command)
+                if command:
+                    await self.run_command(command)
+            except Exception:
+                logger.exception("Command check failed; carrying on")
+
+    async def run_command(self, command: dict) -> None:
+        command_id = command.get("id")
+        reason = command.get("reason") or ""
+        logger.info("Hub asked for a turn-off (%s) %s", command_id, reason)
+
+        if self.expired(command):
+            # The hub does not hand over an expired command, but it can expire
+            # between being handed over and being carried out -- and a "turn the
+            # light off" from hours ago, acted on at 04:00 by a Pi that was
+            # offline, is exactly what nobody asked for.
+            logger.warning("Command %s had expired; not turning the light off", command_id)
+            await asyncio.to_thread(
+                self.hub.record,
+                "error",
+                None,
+                kind="command_expired",
+                message="Command %s expired at %s; not carried out"
+                % (command_id, command.get("expires_at")),
+                command_id=command_id,
+            )
+            return
+
+        if not self.ble.is_connected or self.last_lux is None:
+            # Without the IR sender there is nothing to send, and the hub needs
+            # a real illuminance reading rather than one we made up.
+            logger.error("Cannot carry out command %s: BLE not connected", command_id)
+            await asyncio.to_thread(
+                self.hub.record,
+                "error",
+                None,
+                kind="command_not_executable",
+                message="Command %s: not connected to the IR sender" % command_id,
+                command_id=command_id,
+            )
+            return
+
+        # No LINE notification: whoever asked is being answered by Muse, and
+        # "おやすみなさい" is the wrong thing to say at two in the afternoon.
+        await self.turn_off(
+            "asked for", "command", self.last_lux, notify=False, command_id=command_id
+        )
+
+    def expired(self, command: dict) -> bool:
+        """Whether the command is past its expires_at, as far as we can tell.
+
+        Only when the clock has been set: the Pi Zero W has no RTC, and judging
+        an expiry against a wrong clock would throw away good commands (or keep
+        stale ones).
+        """
+        raw = command.get("expires_at")
+        if not raw or not self.hub.ntp_synced():
+            return False
+        try:
+            expires_at = datetime.fromisoformat(raw)
+        except ValueError:
+            logger.warning("Command %s has an unreadable expires_at: %r", command.get("id"), raw)
+            return False
+        return datetime.now().astimezone() > expires_at
 
     async def verify_light_off(self) -> tuple[bool, Optional[int]]:
         """Wait for the illuminance to drop. Also reports the last lux seen,
