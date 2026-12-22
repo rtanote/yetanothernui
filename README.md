@@ -3,7 +3,8 @@
 Turns off the ceiling light automatically when the resident falls asleep.
 A XIAO nRF52840 (firmware in `hardware/`, already complete) measures illuminance
 and sends IR "off" commands; this Python hub receives lux data via BLE, applies
-the sleep-detection rules, and sends LINE notifications.
+the sleep-detection rules, records what happened to nui-hub, and falls back to
+LINE when it cannot turn the light off.
 
 ```text
 [Light] <── IR ── [XIAO nRF52840] <── BLE ── [This hub (Mac dev / Raspberry Pi prod)]
@@ -60,10 +61,17 @@ Keep `config.yaml` permission at 600 (contains the LINE token).
 
 ## Recording to nui-hub
 
-LINE tells you the moment the light goes off. [nui-hub](https://github.com/rtanote/nui-hub)
-keeps the record, so Muse (or Claude) can be asked "what time did the light go off
-last night?", "how often did it switch off by itself this fortnight?" and "is the
-device alive?" over MCP. The hub is read-only to them; the Pi is the only writer.
+[nui-hub](https://github.com/rtanote/nui-hub) keeps the record, so Muse (or
+Claude) can be asked "what time did the light go off last night?", "how often did
+it switch off by itself this fortnight?" and "is the device alive?" over MCP. The
+hub is read-only to them; the Pi is the only writer.
+
+**A turn-off that worked is not announced on LINE.** It used to be, which meant
+the phone buzzed for the thing that went right and stayed silent about the thing
+that went wrong. The record is the hub's job now, and Muse -- which can be set to
+check every half hour -- is what says the light went off. LINE is kept for the one
+case nothing else will raise: the light still on after three tries, at an hour
+when nobody is going to ask.
 
 Set `hub.url` to the base the hub is published under (no `/ingest` -- the client
 appends it) and `hub.ingest_token` to the write-only token, then `hub.enabled: true`.
@@ -125,9 +133,8 @@ because of a request made at eight the previous evening:
   so the hub counts it apart from the ones the rules fired, and can say which
   request it was the result of.
 
-**No LINE message goes out for a commanded turn-off.** Whoever asked is being
-answered where they asked, and "おやすみなさい" is the wrong thing to say at two
-in the afternoon.
+A commanded turn-off says nothing on LINE either -- whoever asked is being
+answered where they asked.
 
 When the hub has no command path at all -- which is its default, and what it
 does until someone gives it a command token -- it answers 404 here. That is
@@ -177,4 +184,4 @@ Set `logging.file` to `/var/log/light-controller/app.log` in the production
 | Device not found | XIAO powered? Red LED blinking = advertising. Bluetooth permission granted (macOS)? |
 | Connected but no data | Green LED on XIAO should be lit when connected; check `lux:` lines on its serial console |
 | Light doesn't turn off | IR LED aimed at the light? Firmware sends each command twice; hub retries 3 times |
-| No LINE notification | Token/user ID set? Check logs for `LINE API call failed`; cooldown is 600s |
+| No LINE notification | Expected when a turn-off worked -- only failures notify. Otherwise: token/user ID set? Check logs for `LINE API call failed`; cooldown is 600s |

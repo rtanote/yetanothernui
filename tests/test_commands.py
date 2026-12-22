@@ -6,7 +6,7 @@ so the rules it has to keep are spelled out one per test.
 
 import asyncio
 from datetime import datetime, timedelta
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -56,6 +56,7 @@ class FakeHub:
 def make_app(ble=None, hub=None, last_lux=131):
     config = Config()
     config.hub = HubConfig(enabled=True, url="http://hub.test", ingest_token="t")
+    config.judge.lux_threshold = 30  # as calibrated on the real device
     app = App.__new__(App)  # no BLE stack, no outbox on disk
     app.config = config
     app.ble = ble or FakeBle()
@@ -130,27 +131,45 @@ def test_expiry_is_ignored_when_the_clock_was_never_set():
     assert hub.of_type("turn_off")[0]["command_id"] == "cmd-1"
 
 
-def test_no_line_notification_for_a_command():
-    """Whoever asked is being answered by Muse, and "おやすみなさい" is the
-    wrong thing to say at two in the afternoon."""
+def test_a_turn_off_that_worked_says_nothing_on_line():
+    """LINE used to announce the thing that went right and stay silent about
+    the thing that went wrong. The record is the hub's job now; Muse reads it
+    and says the light went off."""
     app = make_app()
     run(app, lambda: app.run_command(command()))
 
     app.notifier.notify.assert_not_called()
 
 
-def test_the_rules_still_notify():
+def test_the_rules_also_say_nothing_when_they_work():
     from light_controller.judge import JudgeResult
 
     app = make_app()
     app.lux_queue.put_nowait(0)
     asyncio.run(app.handle_turn_off(JudgeResult.READING_TIMEOUT, 131))
 
-    app.notifier.notify.assert_called_once()
+    app.notifier.notify.assert_not_called()
     (sent,) = app.hub.of_type("turn_off")
     assert sent["rule"] == "reading_timer"
     # No command: the field is left out, not sent as null
     assert "command_id" not in sent
+
+
+def test_a_light_still_on_after_three_tries_does_reach_the_phone():
+    """The one case worth interrupting someone for: nobody is going to ask the
+    hub at 03:00, and the light burns until morning."""
+    from light_controller.judge import JudgeResult
+
+    app = make_app(ble=FakeBle(sends=True))
+    for _ in range(6):
+        app.lux_queue.put_nowait(131)  # never gets dark: the IR did not land
+    with patch("light_controller.__main__.VERIFY_TIMEOUT", 0.05):
+        asyncio.run(app.handle_turn_off(JudgeResult.FORCE_OFF, 131))
+
+    app.notifier.notify.assert_called_once()
+    message = app.notifier.notify.call_args.args[0]
+    assert "消せませんでした" in message
+    assert app.hub.of_type("error")[-1]["kind"] == "turn_off_unverified"
 
 
 def test_without_the_ir_sender_it_says_so_instead_of_pretending():
@@ -186,6 +205,7 @@ def test_a_failed_send_is_reported_against_the_command():
         "turn_off_unverified",
     ]
     assert all(e["command_id"] == "cmd-1" for e in errors)
+    app.notifier.notify.assert_called_once()
 
 
 def test_an_unreadable_expires_at_does_not_stop_the_command():

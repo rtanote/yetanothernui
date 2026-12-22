@@ -147,9 +147,7 @@ class App:
         )
 
     async def handle_turn_off(self, result: JudgeResult, lux_at_detection: int) -> None:
-        await self.turn_off(
-            RULE_LABELS[result], HUB_RULES[result], lux_at_detection, notify=True
-        )
+        await self.turn_off(RULE_LABELS[result], HUB_RULES[result], lux_at_detection)
 
     async def turn_off(
         self,
@@ -157,10 +155,15 @@ class App:
         hub_rule: str,
         lux_at_detection: int,
         *,
-        notify: bool,
         command_id: Optional[str] = None,
     ) -> bool:
-        """Send "off" until the illuminance says it worked. True if it did."""
+        """Send "off" until the illuminance says it worked. True if it did.
+
+        **A turn-off that worked sends no LINE message.** That is what the hub
+        is for: Muse reads the records and says the light went off. LINE is kept
+        for the case nothing else will raise -- the light that is still on after
+        three tries, which is the one worth waking someone for.
+        """
         logger.info("Turn-off triggered by %s (lux=%d)", rule, lux_at_detection)
         # Left out entirely when there is no command, rather than sent as null:
         # the rules fire on their own, and a null would read as "asked for, by
@@ -194,17 +197,11 @@ class App:
                 **of_command,
             )
             if verified:
-                if notify:
-                    now = datetime.now()
-                    message = (
-                        f"おやすみなさい 💤 電気を消しました。\n"
-                        f"時刻: {now:%H:%M} / ルール: {rule} / 照度: {lux_at_detection}"
-                    )
-                    await asyncio.to_thread(self.notifier.notify, message, now)
                 return True
             logger.warning("Turn-off attempt %d: illuminance did not decrease", attempt)
 
         logger.error("Turn-off failed after %d attempts", TURN_OFF_RETRIES)
+        now = datetime.now()
         await asyncio.to_thread(
             self.hub.record,
             "error",
@@ -213,6 +210,13 @@ class App:
             message="Turn-off (%s) not confirmed after %d attempts"
             % (rule, TURN_OFF_RETRIES),
             **of_command,
+        )
+        await asyncio.to_thread(
+            self.notifier.notify,
+            f"⚠️ 電気を消せませんでした。\n"
+            f"時刻: {now:%H:%M} / ルール: {rule} / 照度: {lux_at_detection}\n"
+            f"{TURN_OFF_RETRIES} 回試しましたが、暗くなったことを確かめられませんでした。",
+            now,
         )
         return False
 
@@ -267,10 +271,8 @@ class App:
             )
             return
 
-        # No LINE notification: whoever asked is being answered by Muse, and
-        # "おやすみなさい" is the wrong thing to say at two in the afternoon.
         await self.turn_off(
-            "asked for", "command", self.last_lux, notify=False, command_id=command_id
+            "asked for", "command", self.last_lux, command_id=command_id
         )
 
     def expired(self, command: dict) -> bool:
